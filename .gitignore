@@ -1,0 +1,15 @@
+# Compiled libraries and binaries
+*.so
+*.o
+*.a
+agy
+agy-fixed
+agy.*.old
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Local caches and editor artifacts
+*.cache
+.DS_Store
