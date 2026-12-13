@@ -50,3 +50,12 @@
   - Unused feature subsystems: `enry/data.init` (~14.3 MiB), `registerAgentBrowserHandlers` + `actuatorserver.init` (~8.5 MiB), `UserImplicitTrajectoryManager.asyncLoadTrajectoryKeyToIdMapFromDisk` (~0.5+ MiB), `runtime.MemProfileRate=0` (~0.7-1.4 MiB).
   - Headless `agy acp`-only cuts (auto-detected via `/proc/self/cmdline`): `chroma/styles.init` (~1.5 MiB), `mtex.init` (~0.5 MiB), `termtex.init` (~0.55 MiB), `cli/render.init.0` (~0.5 MiB), `conversationsearch.(*Index).maintain` (~0.5+ MiB).
   - Not stubbed by default: `setUpHTTPServeMux` / `NewLanguageServerServiceHandler` (~7.6 MiB) because the localhost HTTP API is used by tools like the `conversations` skill and remote-control/IDE bridges (though `agy acp` and CLI talk to `language_server` in-process via `acpLanguageServer` / `sharedServerLanguageServer`).
+
+## 1.5.28 -> 1.5.30 patch drift (audited 2026-12-13)
+
+- `enable-primes-tracing` moved from `CreateLanguageServerAndServe.func10` to `.func11` (1.5.28 already). Closure indices are unstable, so the symbol is now a *closure family*: prefix `...CreateLanguageServerAndServe.func` + all-digit suffix + the `lea "enable-primes-tracing"; mov $0x15,%ecx; call *%rdx` pattern must match.
+- `ReloadTrajectoryIfLoaded` (1.5.28): the old guard expected `test %rax,%rax; je; mov %rax,disp8(%rsp)` after `call LoadTrajectory`, but 1.5.28 emits `mov %rbx,0x78(%rsp)` first, so the guard (and with it the whole unload-on-close chain) failed. The new guard targets the `je` destination instead (verified `leave; ret` = nil-error return) and works on both 1.5.28 and 1.5.30.
+- The old guard jumped into the load-error cleanup, which also calls `cm+0x3d8.LoadAndDelete(id)` (the pending creation-upload map used by `flushCreationUpload`/`New`/`deleteTrajectory`/`Shutdown`); returning nil directly no longer drops a pending creation upload on session close.
+- The old session-close stub passed `ctx = nil`; `ReloadTrajectoryIfLoaded.func1` forwards ctx to `errorreport.ReportErrorContext` and `log.ctxlogf` when `AgentExecutor.Close()` fails, which could nil-deref. The stub now passes `context.Background()`'s itab with a unique sentinel data pointer (trampoline data page), and the guard recognises that sentinel.
+- See DOCS.md "SSD burn" for the write-amplification analysis (task-log O(n^2) rewrites, 150 ms running-step republish, 32 KiB conversation DB pages).
+

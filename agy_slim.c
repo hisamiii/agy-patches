@@ -632,9 +632,9 @@ static int patch_bool_return(const char *label, uintptr_t addr, size_t sz, int v
     return -1;
 }
 
-/* Force a FeatureProvider.GetBool(flag_name) indirect call (lea flag,%rbx; mov $len,%ecx; [nop]; call *%rdx) to return constant bool */
-static int patch_feature_bool_call(const char *label, uintptr_t addr, size_t sz,
-                                   const char *flag_name, int force_val) {
+/* Locate a FeatureProvider.GetBool(flag_name) indirect call site:
+ * lea flag(%rip),%rbx; mov $len,%ecx; [nops]; call *%rdx. Returns offset of `ff d2` or -1. */
+static ssize_t find_feature_bool_call(uintptr_t addr, size_t sz, const char *flag_name) {
     size_t flen = strlen(flag_name);
     if (sz < 32 || flen == 0 || flen > 128) return -1;
     const uint8_t *p = (const uint8_t *)addr;
@@ -653,25 +653,33 @@ static int patch_feature_bool_call(const char *label, uintptr_t addr, size_t sz,
 
             /* Find call *%rdx (ff d2) within next 0..6 bytes (allowing alignment NOPs) */
             for (size_t k = i + 12; k + 2 <= sz && k <= i + 18; k++) {
-                if (p[k] == 0xff && p[k + 1] == 0xd2) {
-                    uint8_t rep[2];
-                    if (force_val) {
-                        rep[0] = 0xb0; rep[1] = 0x01; /* mov $1, %al */
-                    } else {
-                        rep[0] = 0x31; rep[1] = 0xc0; /* xor %eax, %eax */
-                    }
-                    if (patch_code(addr + k, rep, sizeof(rep)) == 0) {
-                        LOGF("patched %s (%s) @ 0x%lx -> %s",
-                             label, flag_name, (unsigned long)(addr + k),
-                             force_val ? "true" : "false");
-                        return 0;
-                    }
-                    return -1;
-                }
+                if (p[k] == 0xff && p[k + 1] == 0xd2) return (ssize_t)k;
             }
         }
     }
-    LOGF("%s (%s) call pattern not found", label, flag_name);
+    return -1;
+}
+
+/* Force a FeatureProvider.GetBool(flag_name) indirect call (lea flag,%rbx; mov $len,%ecx; [nop]; call *%rdx) to return constant bool */
+static int patch_feature_bool_call(const char *label, uintptr_t addr, size_t sz,
+                                   const char *flag_name, int force_val) {
+    ssize_t k = find_feature_bool_call(addr, sz, flag_name);
+    if (k < 0) {
+        LOGF("%s (%s) call pattern not found", label, flag_name);
+        return -1;
+    }
+    uint8_t rep[2];
+    if (force_val) {
+        rep[0] = 0xb0; rep[1] = 0x01; /* mov $1, %al */
+    } else {
+        rep[0] = 0x31; rep[1] = 0xc0; /* xor %eax, %eax */
+    }
+    if (patch_code(addr + (size_t)k, rep, sizeof(rep)) == 0) {
+        LOGF("patched %s (%s) @ 0x%lx -> %s",
+             label, flag_name, (unsigned long)(addr + (size_t)k),
+             force_val ? "true" : "false");
+        return 0;
+    }
     return -1;
 }
 
@@ -953,11 +961,33 @@ static int install_cm_capture_hook(struct tramp_arena *ta, const char *label,
     return 0;
 }
 
-/* Guard ReloadTrajectoryIfLoaded so ctx.itab == 0 unloads without calling LoadTrajectory */
+/* Trampoline data page layout (RW, never executable) */
+#define TD_CASCADE_MANAGER 0   /* captured *CascadeManager */
+#define TD_STEPS_SLICE_RET 8   /* StepsSlice -> loadStepRangeLocked return address */
+#define TD_UNLOAD_SENTINEL 16  /* address used as unique ctx.data marker (contents unused) */
+#define TD_BG_CTX_ITAB     24  /* go:itab.context.backgroundCtx,context.Context */
+#define TD_SENTINEL_PTR    32  /* value = data_va + TD_UNLOAD_SENTINEL */
+
+/* Resolve the context.Background() itab from `lea itab(%rip),%rax; lea zerobase(%rip),%rbx; ret` */
+static uintptr_t resolve_bg_ctx_itab(uintptr_t addr, size_t sz) {
+    if (sz < 15) return 0;
+    const uint8_t *p = (const uint8_t *)addr;
+    if (p[0] != 0x48 || p[1] != 0x8d || p[2] != 0x05 ||
+        p[7] != 0x48 || p[8] != 0x8d || p[9] != 0x1d || p[14] != 0xc3) {
+        LOGF("context.Background signature mismatch at 0x%lx", (unsigned long)addr);
+        return 0;
+    }
+    int32_t d = 0;
+    memcpy(&d, p + 3, 4);
+    return addr + 7 + (intptr_t)d;
+}
+
+/* Guard ReloadTrajectoryIfLoaded: when ctx is the unload sentinel (or a nil ctx), skip
+ * LoadTrajectory and return a nil error from the function's own `leave; ret`. */
 static int install_reload_unload_guard(struct tramp_arena *ta,
                                        uintptr_t reload_addr, size_t reload_sz,
                                        uintptr_t load_addr) {
-    if (reload_sz < 0x180 || ta->used + 48 > ta->cap) return -1;
+    if (reload_sz < 0x180 || ta->used + 64 > ta->cap) return -1;
     const uint8_t *p = (const uint8_t *)reload_addr;
 
     /* Find call LoadTrajectory (e8 rel32) */
@@ -972,35 +1002,39 @@ static int install_reload_unload_guard(struct tramp_arena *ta,
             }
         }
     }
-    if (call_off < 32) {
+    if (call_off < 40) {
         LOGF("ReloadTrajectoryIfLoaded: call LoadTrajectory not found");
         return -1;
     }
 
-    /* Find mov disp32(%rsp), %rbx (48 8b 9c 24 disp32) within 40 bytes before call */
+    /* Find ctx reload: mov disp32(%rsp),%rbx (48 8b 9c 24) immediately followed by
+     * mov disp32(%rsp),%rcx (48 8b 8c 24) within 40 bytes before the call */
     size_t rbx_off = 0;
-    for (size_t i = call_off - 40; i + 8 <= call_off; i++) {
-        if (p[i] == 0x48 && p[i + 1] == 0x8b && p[i + 2] == 0x9c && p[i + 3] == 0x24) {
+    int32_t rcx_disp = 0;
+    for (size_t i = call_off - 40; i + 16 <= call_off; i++) {
+        if (p[i] == 0x48 && p[i + 1] == 0x8b && p[i + 2] == 0x9c && p[i + 3] == 0x24 &&
+            p[i + 8] == 0x48 && p[i + 9] == 0x8b && p[i + 10] == 0x8c && p[i + 11] == 0x24) {
             rbx_off = i;
+            memcpy(&rcx_disp, p + i + 12, 4);
             break;
         }
     }
-    if (rbx_off == 0) {
-        LOGF("ReloadTrajectoryIfLoaded: mov disp(%%rsp), %%rbx not found");
+    if (rbx_off == 0 || rcx_disp <= 0 || rcx_disp > 0x400) {
+        LOGF("ReloadTrajectoryIfLoaded: ctx (%%rbx,%%rcx) reload not found");
         return -1;
     }
 
-    /* Find test %rax,%rax; je rel8 (48 85 c0 74 XX) after call -> cleanup starts right after */
-    size_t cleanup_off = 0;
-    for (size_t i = call_off + 5; i + 9 <= reload_sz && i <= call_off + 24; i++) {
-        if (p[i] == 0x48 && p[i + 1] == 0x85 && p[i + 2] == 0xc0 && p[i + 3] == 0x74 &&
-            p[i + 5] == 0x48 && p[i + 6] == 0x89 && p[i + 7] == 0x44 && p[i + 8] == 0x24) {
-            cleanup_off = i + 5;
+    /* Find test %rax,%rax; je rel8 after the call whose target is `leave; ret` (nil-error return) */
+    size_t ret_off = 0;
+    for (size_t i = call_off + 5; i + 5 <= reload_sz && i <= call_off + 24; i++) {
+        if (p[i] == 0x48 && p[i + 1] == 0x85 && p[i + 2] == 0xc0 && p[i + 3] == 0x74) {
+            size_t tgt = i + 5 + (size_t)(int8_t)p[i + 4];
+            if (tgt + 2 <= reload_sz && p[tgt] == 0xc9 && p[tgt + 1] == 0xc3) ret_off = tgt;
             break;
         }
     }
-    if (cleanup_off == 0) {
-        LOGF("ReloadTrajectoryIfLoaded: post-call cleanup site not found");
+    if (ret_off == 0) {
+        LOGF("ReloadTrajectoryIfLoaded: post-call nil-error return site not found");
         return -1;
     }
 
@@ -1008,21 +1042,30 @@ static int install_reload_unload_guard(struct tramp_arena *ta,
     uint8_t *w = ta->code + ta->used;
     size_t pos = 0;
 
-    /* Copy original 8-byte mov disp32(%rsp), %rbx */
+    /* mov disp(%rsp),%rbx (original); test %rbx,%rbx; jz .unload */
     memcpy(w + pos, p + rbx_off, 8); pos += 8;
-    /* test %rbx, %rbx; jz +5 */
     w[pos++] = 0x48; w[pos++] = 0x85; w[pos++] = 0xdb;
-    w[pos++] = 0x74; w[pos++] = 0x05;
-    /* normal caller: jmp rbx_off + 8 */
+    size_t jz1 = pos; w[pos++] = 0x74; w[pos++] = 0x00;
+    /* mov disp(%rsp),%rcx (original next insn); cmp [rip+sentinel_ptr],%rcx; je .unload */
+    memcpy(w + pos, p + rbx_off + 8, 8); pos += 8;
+    int32_t d_sent = 0;
+    if (!rel32_ok(stub_va + pos + 7, ta->data_va + TD_SENTINEL_PTR, &d_sent)) return -1;
+    w[pos++] = 0x48; w[pos++] = 0x3b; w[pos++] = 0x0d;
+    memcpy(w + pos, &d_sent, 4); pos += 4;
+    size_t je2 = pos; w[pos++] = 0x74; w[pos++] = 0x00;
+    /* normal caller: jmp rbx_off + 8 (re-executes the idempotent rcx load) */
     int32_t d_norm = 0;
     if (!rel32_ok(stub_va + pos + 5, reload_addr + rbx_off + 8, &d_norm)) return -1;
     w[pos++] = 0xe9; memcpy(w + pos, &d_norm, 4); pos += 4;
-    /* unload-only (ctx.itab == 0): xor %eax,%eax; xor %ebx,%ebx; jmp cleanup_off */
+    /* .unload: xor %eax,%eax; xor %ebx,%ebx; jmp `leave; ret` (return nil error) */
+    size_t unload_pos = pos;
     w[pos++] = 0x31; w[pos++] = 0xc0;
     w[pos++] = 0x31; w[pos++] = 0xdb;
-    int32_t d_cln = 0;
-    if (!rel32_ok(stub_va + pos + 5, reload_addr + cleanup_off, &d_cln)) return -1;
-    w[pos++] = 0xe9; memcpy(w + pos, &d_cln, 4); pos += 4;
+    int32_t d_ret = 0;
+    if (!rel32_ok(stub_va + pos + 5, reload_addr + ret_off, &d_ret)) return -1;
+    w[pos++] = 0xe9; memcpy(w + pos, &d_ret, 4); pos += 4;
+    w[jz1 + 1] = (uint8_t)(unload_pos - (jz1 + 2));
+    w[je2 + 1] = (uint8_t)(unload_pos - (je2 + 2));
 
     uint8_t patch[8];
     int32_t d_jmp = 0;
@@ -1032,17 +1075,17 @@ static int install_reload_unload_guard(struct tramp_arena *ta,
 
     if (patch_code(reload_addr + rbx_off, patch, sizeof(patch)) != 0) return -1;
     ta->used += (pos + 15) & ~(size_t)15;
-    LOGF("installed ReloadTrajectoryIfLoaded unload-guard @ 0x%lx -> stub 0x%lx",
-         (unsigned long)(reload_addr + rbx_off), (unsigned long)stub_va);
+    LOGF("installed ReloadTrajectoryIfLoaded unload-guard @ 0x%lx (ret=+0x%lx) -> stub 0x%lx",
+         (unsigned long)(reload_addr + rbx_off), (unsigned long)ret_off, (unsigned long)stub_va);
     return 0;
 }
 
-/* Tail-call ReloadTrajectoryIfLoaded(cm, nil, sessionID) at exit of handleSessionClose */
+/* Tail-call ReloadTrajectoryIfLoaded(cm, <background ctx w/ unload sentinel>, sessionID) at exit of handleSessionClose */
 static int install_session_close_unload_hook(struct tramp_arena *ta,
                                              uintptr_t close_addr, size_t close_sz,
                                              uintptr_t newproc_addr,
                                              uintptr_t reload_addr) {
-    if (close_sz < 0x180 || ta->used + 80 > ta->cap) return -1;
+    if (close_sz < 0x180 || ta->used + 96 > ta->cap) return -1;
     const uint8_t *p = (const uint8_t *)close_addr;
 
     /* 1. Find stack offset of *sessionCloseParams via: mov disp32(%rsp),%rdx; mov (%rdx),%rcx; mov 0x8(%rdx),%rdi */
@@ -1120,9 +1163,16 @@ static int install_session_close_unload_hook(struct tramp_arena *ta,
     /* test %rax, %rax; jz .done */
     w[pos++] = 0x48; w[pos++] = 0x85; w[pos++] = 0xc0;
     size_t jz3 = pos; w[pos++] = 0x74; w[pos++] = 0x00;
-    /* xor %ebx, %ebx; xor %ecx, %ecx; leave; jmp ReloadTrajectoryIfLoaded */
-    w[pos++] = 0x31; w[pos++] = 0xdb;
-    w[pos++] = 0x31; w[pos++] = 0xc9;
+    /* ctx = (context.Background itab, &unload_sentinel): a valid non-nil context whose data
+     * pointer is a unique marker recognised by the ReloadTrajectoryIfLoaded guard.
+     * mov [rip+bg_itab],%rbx; mov [rip+sentinel_ptr],%rcx; leave; jmp ReloadTrajectoryIfLoaded */
+    int32_t d_itab = 0, d_sent = 0;
+    if (!rel32_ok(stub_va + pos + 7, ta->data_va + TD_BG_CTX_ITAB, &d_itab)) return -1;
+    w[pos++] = 0x48; w[pos++] = 0x8b; w[pos++] = 0x1d;
+    memcpy(w + pos, &d_itab, 4); pos += 4;
+    if (!rel32_ok(stub_va + pos + 7, ta->data_va + TD_SENTINEL_PTR, &d_sent)) return -1;
+    w[pos++] = 0x48; w[pos++] = 0x8b; w[pos++] = 0x0d;
+    memcpy(w + pos, &d_sent, 4); pos += 4;
     w[pos++] = 0xc9;
     int32_t d_rel = 0;
     if (!rel32_ok(stub_va + pos + 5, reload_addr, &d_rel)) return -1;
@@ -1254,8 +1304,8 @@ static int install_steps_slice_noclone_hook(struct tramp_arena *ta,
         return -1;
     }
 
-    /* Store StepsSlice return address at ta->data_va + 8 (offset 0 is g_cascade_manager) */
-    uintptr_t slot_va = ta->data_va + 8;
+    /* Store StepsSlice return address in the trampoline data page (offset 0 is g_cascade_manager) */
+    uintptr_t slot_va = ta->data_va + TD_STEPS_SLICE_RET;
     *(volatile uint64_t *)slot_va = (uint64_t)ret_va;
 
     uintptr_t stub_va = (uintptr_t)(ta->code + ta->used);
@@ -1288,6 +1338,379 @@ static int install_steps_slice_noclone_hook(struct tramp_arena *ta,
     LOGF("installed StepsSlice zero-clone cache-hit hook @ 0x%lx (ret=0x%lx) -> stub 0x%lx",
          (unsigned long)(load_range_addr + call_off), (unsigned long)ret_va, (unsigned long)stub_va);
     return 0;
+}
+
+/* ---- SSD write-amplification fixes ----
+ *
+ * (1) task.(*taskImpl).LogProgress(ctx, msg, replace) in append mode does
+ *     ReadFile(whole log) + append + WriteFile(O_TRUNC, whole log).
+ *     Fix: append mode skips the read and calls fs.Path.AppendFile(msg) (O_APPEND),
+ *     which has the exact same Go ABI as fs.Path.WriteFile.
+ * (2) runningCommand.waitInBackground.func1 (1 s ticker) calls
+ *     LogProgress(ctx, ToValidUTF8(fullOutput), replace=true): a full O_TRUNC rewrite
+ *     of the whole task log every second -> O(n^2) bytes written per task.
+ *     Fix: when the new string strictly extends the last successfully written output
+ *     (byte-exact prefix, last byte ASCII so no split UTF-8 sequence), pass only the
+ *     delta with replace=false (-> O_APPEND). Any failed write zeroes the remembered
+ *     length so the next tick does a full, self-healing rewrite.
+ * (3) commandOutputStreamer republishes the running step (full output payload, a
+ *     SQLite UPDATE of the conversation DB + 2 index pages) every 150 ms while output flows.
+ * (4) Conversation DBs are created with PRAGMA page_size = 32768, so each small step
+ *     UPDATE dirties >= 3 x 32 KiB WAL frames. Only affects newly created DBs.
+ */
+
+static int skip_nops(const uint8_t *p, size_t sz, size_t *i) {
+    while (*i < sz) {
+        if (p[*i] == 0x90) { (*i)++; continue; }
+        if (*i + 2 <= sz && p[*i] == 0x66 && p[*i + 1] == 0x90) { *i += 2; continue; }
+        if (*i + 3 <= sz && p[*i] == 0x0f && p[*i + 1] == 0x1f && p[*i + 2] == 0x00) { *i += 3; continue; }
+        if (*i + 4 <= sz && p[*i] == 0x0f && p[*i + 1] == 0x1f && p[*i + 2] == 0x40) { *i += 4; continue; }
+        if (*i + 5 <= sz && p[*i] == 0x0f && p[*i + 1] == 0x1f && p[*i + 2] == 0x44) { *i += 5; continue; }
+        if (*i + 6 <= sz && p[*i] == 0x66 && p[*i + 1] == 0x0f && p[*i + 2] == 0x1f && p[*i + 3] == 0x44) { *i += 6; continue; }
+        break;
+    }
+    return 0;
+}
+
+/* Length of a REX.W mov/lea (8b/8d/89 reg) whose destination register is in `allowed_mask`
+ * (bit n = register n, rax=0 rcx=1 rdx=2 rbx=3). Returns 0 if not such an instruction. */
+static size_t safe_dest_insn_len(const uint8_t *p, size_t avail, unsigned allowed_mask) {
+    if (avail < 3 || p[0] != 0x48) return 0;
+    uint8_t op = p[1], m = p[2];
+    unsigned mod = m >> 6, reg = (m >> 3) & 7, rm = m & 7;
+    unsigned dest;
+    if (op == 0x8b || op == 0x8d) {
+        dest = reg;
+    } else if (op == 0x89 && mod == 3) {
+        dest = rm;
+    } else {
+        return 0;
+    }
+    if (!(allowed_mask & (1u << dest))) return 0;
+    size_t len;
+    if (mod == 3) len = 3;
+    else if (mod == 0 && rm == 5) len = 7;
+    else if (mod == 0 && rm == 4) len = 4;
+    else if (mod == 0) len = 3;
+    else if (mod == 1) len = (rm == 4) ? 5 : 4;
+    else len = (rm == 4) ? 8 : 7;
+    if (op == 0x8d && mod == 3) return 0;
+    return len <= avail ? len : 0;
+}
+
+struct logprog_sites {
+    int32_t flag_disp;  /* replace-flag spill slot (mov %r8b, disp(%rsp)) */
+    size_t je_off;      /* `je append_branch` (74 xx) */
+    size_t call_off;    /* `call fs.Path.WriteFile` */
+};
+
+static int find_log_progress_sites(uintptr_t addr, size_t sz, uintptr_t writefile,
+                                   uintptr_t readfile, struct logprog_sites *out) {
+    if (sz < 0x100 || sz > 0x1000) return -1;
+    const uint8_t *p = (const uint8_t *)addr;
+    memset(out, 0, sizeof(*out));
+
+    /* 1. replace flag spill in prologue: 44 88 84 24 <disp32> */
+    int32_t flag = -1;
+    for (size_t i = 0; i + 8 <= sz && i < 0x60; i++) {
+        if (p[i] == 0x44 && p[i + 1] == 0x88 && p[i + 2] == 0x84 && p[i + 3] == 0x24) {
+            memcpy(&flag, p + i + 4, 4);
+            break;
+        }
+    }
+    if (flag <= 0 || flag > 0x400) return -1;
+
+    /* 2. movzbl flag(%rsp),%edx; test %dl,%dl; je append (0f b6 94 24 <flag> 84 d2 74 xx) */
+    size_t je = 0;
+    for (size_t i = 0; i + 12 <= sz && i < 0x100; i++) {
+        int32_t d = 0;
+        if (p[i] == 0x0f && p[i + 1] == 0xb6 && p[i + 2] == 0x94 && p[i + 3] == 0x24) {
+            memcpy(&d, p + i + 4, 4);
+            if (d == flag && p[i + 8] == 0x84 && p[i + 9] == 0xd2 && p[i + 10] == 0x74) {
+                je = i + 10;
+                break;
+            }
+        }
+    }
+    if (!je) return -1;
+
+    /* 3. append branch (je target) must call fs.Path.ReadFile within 0x50 bytes */
+    size_t tgt = je + 2 + (size_t)(int8_t)p[je + 1];
+    int has_read = 0;
+    for (size_t i = tgt; i + 5 <= sz && i < tgt + 0x50; i++) {
+        if (p[i] == 0xe8) {
+            int32_t rel = 0;
+            memcpy(&rel, p + i + 1, 4);
+            if (addr + i + 5 + (intptr_t)rel == readfile) { has_read = 1; break; }
+        }
+    }
+    if (!has_read) return -1;
+
+    /* 4. exactly one `call fs.Path.WriteFile`, followed by leave; ret */
+    size_t call = 0;
+    int ncall = 0;
+    for (size_t i = 0; i + 7 <= sz; i++) {
+        if (p[i] == 0xe8) {
+            int32_t rel = 0;
+            memcpy(&rel, p + i + 1, 4);
+            if (addr + i + 5 + (intptr_t)rel == writefile) { call = i; ncall++; }
+        }
+    }
+    if (ncall != 1 || p[call + 5] != 0xc9 || p[call + 6] != 0xc3) return -1;
+
+    out->flag_disp = flag;
+    out->je_off = je;
+    out->call_off = call;
+    return 0;
+}
+
+static int install_task_log_append_hook(struct tramp_arena *ta, uintptr_t addr, size_t sz,
+                                        uintptr_t writefile, uintptr_t appendfile, uintptr_t readfile) {
+    struct logprog_sites s;
+    if (ta->used + 32 > ta->cap) return -1;
+    if (find_log_progress_sites(addr, sz, writefile, readfile, &s) != 0) {
+        LOGF("task.LogProgress append/WriteFile sites not found");
+        return -1;
+    }
+    uintptr_t stub_va = (uintptr_t)(ta->code + ta->used);
+    uint8_t *w = ta->code + ta->used;
+    size_t pos = 0;
+
+    /* cmpb $0x0, flag+8(%rsp)  (entered via call: +8 for the return address) */
+    int32_t fd8 = s.flag_disp + 8;
+    w[pos++] = 0x80; w[pos++] = 0xbc; w[pos++] = 0x24;
+    memcpy(w + pos, &fd8, 4); pos += 4;
+    w[pos++] = 0x00;
+    /* jne fs.Path.WriteFile (replace mode, unchanged behavior) */
+    int32_t d_w = 0;
+    if (!rel32_ok(stub_va + pos + 6, writefile, &d_w)) return -1;
+    w[pos++] = 0x0f; w[pos++] = 0x85; memcpy(w + pos, &d_w, 4); pos += 4;
+    /* jmp fs.Path.AppendFile (append mode: O_APPEND the new bytes only) */
+    int32_t d_a = 0;
+    if (!rel32_ok(stub_va + pos + 5, appendfile, &d_a)) return -1;
+    w[pos++] = 0xe9; memcpy(w + pos, &d_a, 4); pos += 4;
+
+    uint8_t call_patch[5];
+    int32_t d_call = 0;
+    if (!rel32_ok(addr + s.call_off + 5, stub_va, &d_call)) return -1;
+    call_patch[0] = 0xe8; memcpy(call_patch + 1, &d_call, 4);
+    static const uint8_t nop2[2] = {0x66, 0x90};
+
+    /* Append mode now builds data = []byte(msg) (no ReadFile) and the stub routes it to AppendFile */
+    if (patch_code(addr + s.call_off, call_patch, sizeof(call_patch)) != 0) return -1;
+    if (patch_code(addr + s.je_off, nop2, sizeof(nop2)) != 0) return -1;
+    ta->used += (pos + 15) & ~(size_t)15;
+    LOGF("installed task.LogProgress append-mode O_APPEND hook @ 0x%lx (flag=0x%x) -> stub 0x%lx",
+         (unsigned long)(addr + s.call_off), (unsigned)s.flag_disp, (unsigned long)stub_va);
+    return 0;
+}
+
+struct flush_sites {
+    int32_t last_disp;  /* stack slot holding *string (last successfully written raw output) */
+    size_t r8_off;      /* `mov $0x1,%r8d` (replace=true) right before the LogProgress call */
+    size_t err_off;     /* first instruction of the LogProgress error path */
+    size_t err_len;     /* length of the relocatable instruction at err_off (movups %xmm15,disp(%rsp)) */
+};
+
+static int find_task_log_flush_sites(uintptr_t addr, size_t sz, uintptr_t utf8_addr, struct flush_sites *out) {
+    if (sz < 0x100 || sz > 0x1000 || !utf8_addr) return -1;
+    const uint8_t *p = (const uint8_t *)addr;
+    memset(out, 0, sizeof(*out));
+
+    /* 1. call ToValidUTF8StringWithReplacement */
+    size_t v = 0;
+    for (size_t i = 0; i + 5 <= sz; i++) {
+        if (p[i] == 0xe8) {
+            int32_t rel = 0;
+            memcpy(&rel, p + i + 1, 4);
+            if (addr + i + 5 + (intptr_t)rel == utf8_addr) { v = i; break; }
+        }
+    }
+    if (!v) return -1;
+
+    /* 2. `last` slot: mov D(%rsp),%rcx; cmp %rbx,0x8(%rcx) (unchanged-output check) before the call */
+    int32_t last = -1;
+    for (size_t i = 0; i + 12 <= v; i++) {
+        int32_t d = -1;
+        size_t n = 0;
+        if (p[i] == 0x48 && p[i + 1] == 0x8b && p[i + 2] == 0x8c && p[i + 3] == 0x24) { memcpy(&d, p + i + 4, 4); n = 8; }
+        else if (p[i] == 0x48 && p[i + 1] == 0x8b && p[i + 2] == 0x4c && p[i + 3] == 0x24) { d = p[i + 4]; n = 5; }
+        if (n && p[i + n] == 0x48 && p[i + n + 1] == 0x39 && p[i + n + 2] == 0x59 && p[i + n + 3] == 0x08) {
+            last = d;
+            break;
+        }
+    }
+    if (last <= 0 || last > 0x400) return -1;
+
+    /* 3. mov %rax,%rdi; mov %rbx,%rsi; mov $0x1,%r8d right after the UTF-8 call */
+    size_t r8 = 0;
+    for (size_t i = v + 5; i + 12 <= sz && i < v + 0x30; i++) {
+        if (p[i] == 0x48 && p[i + 1] == 0x89 && p[i + 2] == 0xc7 &&
+            p[i + 3] == 0x48 && p[i + 4] == 0x89 && p[i + 5] == 0xde &&
+            p[i + 6] == 0x41 && p[i + 7] == 0xb8 && p[i + 8] == 0x01 && p[i + 9] == 0x00 &&
+            p[i + 10] == 0x00 && p[i + 11] == 0x00) {
+            r8 = i + 6;
+            break;
+        }
+    }
+    if (!r8) return -1;
+
+    /* 4. Only rax/rcx/rdx/rbx movs between the r8d load and `call *%rdx` (rdi/rsi/r8 untouched) */
+    size_t i = r8 + 6;
+    while (i + 2 <= sz && i < r8 + 0x30) {
+        if (p[i] == 0xff && p[i + 1] == 0xd2) break;
+        size_t n = safe_dest_insn_len(p + i, sz - i, 0x0f);
+        if (!n) return -1;
+        i += n;
+    }
+    if (i + 2 > sz || p[i] != 0xff || p[i + 1] != 0xd2) return -1;
+    i += 2;
+
+    /* 5. [nops] test %rax,%rax; je ok -> error path starts right after the je */
+    skip_nops(p, sz, &i);
+    if (i + 5 > sz || p[i] != 0x48 || p[i + 1] != 0x85 || p[i + 2] != 0xc0) return -1;
+    i += 3;
+    if (p[i] == 0x74) i += 2;
+    else if (p[i] == 0x0f && p[i + 1] == 0x84) i += 6;
+    else return -1;
+
+    /* 6. error path first insn: movups %xmm15,disp(%rsp) (44 0f 11 7c 24 d8 | 44 0f 11 bc 24 d32) */
+    if (i + 9 <= sz && p[i] == 0x44 && p[i + 1] == 0x0f && p[i + 2] == 0x11 && p[i + 3] == 0x7c && p[i + 4] == 0x24) {
+        out->err_len = 6;
+    } else if (i + 9 <= sz && p[i] == 0x44 && p[i + 1] == 0x0f && p[i + 2] == 0x11 && p[i + 3] == 0xbc && p[i + 4] == 0x24) {
+        out->err_len = 9;
+    } else {
+        return -1;
+    }
+    out->last_disp = last;
+    out->r8_off = r8;
+    out->err_off = i;
+    return 0;
+}
+
+static int install_task_log_delta_hook(struct tramp_arena *ta, uintptr_t addr, size_t sz, uintptr_t utf8_addr) {
+    struct flush_sites s;
+    if (ta->used + 192 > ta->cap) return -1;
+    if (find_task_log_flush_sites(addr, sz, utf8_addr, &s) != 0) {
+        LOGF("waitInBackground task-log flush sites not found");
+        return -1;
+    }
+
+    /* ---- stub 1: called in place of `mov $0x1,%r8d`; may only touch rdi/rsi/r8-r13/flags ---- */
+    uintptr_t s1_va = (uintptr_t)(ta->code + ta->used);
+    uint8_t *w = ta->code + ta->used;
+    size_t pos = 0;
+    int32_t ld8 = s.last_disp + 8;
+    static const uint8_t pre[] = {
+        0x41, 0xb8, 0x01, 0x00, 0x00, 0x00,       /* mov $1,%r8d (default: full rewrite) */
+    };
+    memcpy(w + pos, pre, sizeof(pre)); pos += sizeof(pre);
+    w[pos++] = 0x4c; w[pos++] = 0x8b; w[pos++] = 0x8c; w[pos++] = 0x24;  /* mov last+8(%rsp),%r9 */
+    memcpy(w + pos, &ld8, 4); pos += 4;
+    size_t j_ret[8];
+    int nret = 0;
+    w[pos++] = 0x4d; w[pos++] = 0x85; w[pos++] = 0xc9;                   /* test %r9,%r9 */
+    j_ret[nret++] = pos; w[pos++] = 0x74; w[pos++] = 0x00;               /* jz .ret */
+    w[pos++] = 0x4d; w[pos++] = 0x8b; w[pos++] = 0x51; w[pos++] = 0x08;  /* mov 8(%r9),%r10 (last.len) */
+    w[pos++] = 0x4d; w[pos++] = 0x85; w[pos++] = 0xd2;                   /* test %r10,%r10 */
+    j_ret[nret++] = pos; w[pos++] = 0x74; w[pos++] = 0x00;               /* jz .ret */
+    w[pos++] = 0x4c; w[pos++] = 0x39; w[pos++] = 0xd6;                   /* cmp %r10,%rsi */
+    j_ret[nret++] = pos; w[pos++] = 0x76; w[pos++] = 0x00;               /* jbe .ret (need len(new) > len(last)) */
+    w[pos++] = 0x4d; w[pos++] = 0x8b; w[pos++] = 0x19;                   /* mov (%r9),%r11 (last.ptr) */
+    w[pos++] = 0x43; w[pos++] = 0x80; w[pos++] = 0x7c; w[pos++] = 0x13; w[pos++] = 0xff; w[pos++] = 0x80; /* cmpb $0x80,-1(%r11,%r10) */
+    j_ret[nret++] = pos; w[pos++] = 0x73; w[pos++] = 0x00;               /* jae .ret (last byte non-ASCII) */
+    w[pos++] = 0x45; w[pos++] = 0x31; w[pos++] = 0xe4;                   /* xor %r12d,%r12d */
+    size_t l8 = pos;
+    w[pos++] = 0x4d; w[pos++] = 0x8d; w[pos++] = 0x6c; w[pos++] = 0x24; w[pos++] = 0x08; /* lea 8(%r12),%r13 */
+    w[pos++] = 0x4d; w[pos++] = 0x39; w[pos++] = 0xd5;                   /* cmp %r10,%r13 */
+    size_t j_tail = pos; w[pos++] = 0x77; w[pos++] = 0x00;               /* ja .tail */
+    w[pos++] = 0x4f; w[pos++] = 0x8b; w[pos++] = 0x2c; w[pos++] = 0x23; /* mov (%r11,%r12),%r13 */
+    w[pos++] = 0x4e; w[pos++] = 0x3b; w[pos++] = 0x2c; w[pos++] = 0x27; /* cmp (%rdi,%r12),%r13 */
+    j_ret[nret++] = pos; w[pos++] = 0x75; w[pos++] = 0x00;               /* jne .ret */
+    w[pos++] = 0x49; w[pos++] = 0x83; w[pos++] = 0xc4; w[pos++] = 0x08; /* add $8,%r12 */
+    w[pos++] = 0xeb; w[pos] = (uint8_t)(int8_t)((int)l8 - (int)(pos + 1)); pos++; /* jmp .l8 */
+    size_t tail = pos;
+    w[pos++] = 0x4d; w[pos++] = 0x39; w[pos++] = 0xd4;                   /* cmp %r10,%r12 */
+    size_t j_eq = pos; w[pos++] = 0x73; w[pos++] = 0x00;                 /* jae .eq */
+    w[pos++] = 0x47; w[pos++] = 0x0f; w[pos++] = 0xb6; w[pos++] = 0x2c; w[pos++] = 0x23; /* movzbl (%r11,%r12),%r13d */
+    w[pos++] = 0x46; w[pos++] = 0x3a; w[pos++] = 0x2c; w[pos++] = 0x27; /* cmp (%rdi,%r12),%r13b */
+    j_ret[nret++] = pos; w[pos++] = 0x75; w[pos++] = 0x00;               /* jne .ret */
+    w[pos++] = 0x49; w[pos++] = 0xff; w[pos++] = 0xc4;                   /* inc %r12 */
+    w[pos++] = 0xeb; w[pos] = (uint8_t)(int8_t)((int)tail - (int)(pos + 1)); pos++; /* jmp .tail */
+    size_t eq = pos;
+    w[pos++] = 0x4c; w[pos++] = 0x01; w[pos++] = 0xd7;                   /* add %r10,%rdi */
+    w[pos++] = 0x4c; w[pos++] = 0x29; w[pos++] = 0xd6;                   /* sub %r10,%rsi */
+    w[pos++] = 0x45; w[pos++] = 0x31; w[pos++] = 0xc0;                   /* xor %r8d,%r8d (append) */
+    size_t ret = pos;
+    w[pos++] = 0xc3;                                                      /* .ret */
+    for (int k = 0; k < nret; k++) {
+        size_t d = ret - (j_ret[k] + 2);
+        if (d > 127) return -1;
+        w[j_ret[k] + 1] = (uint8_t)d;
+    }
+    w[j_tail + 1] = (uint8_t)(tail - (j_tail + 2));
+    w[j_eq + 1] = (uint8_t)(eq - (j_eq + 2));
+    size_t s1_len = (pos + 15) & ~(size_t)15;
+
+    /* ---- stub 2: error path -> forget `last` length so the next tick self-heals with a full rewrite ---- */
+    uintptr_t s2_va = s1_va + s1_len;
+    uint8_t *w2 = ta->code + ta->used + s1_len;
+    size_t p2 = 0;
+    const uint8_t *src = (const uint8_t *)addr;
+    w2[p2++] = 0x4c; w2[p2++] = 0x8b; w2[p2++] = 0xa4; w2[p2++] = 0x24; /* mov last(%rsp),%r12 */
+    memcpy(w2 + p2, &s.last_disp, 4); p2 += 4;
+    w2[p2++] = 0x4d; w2[p2++] = 0x85; w2[p2++] = 0xe4;                   /* test %r12,%r12 */
+    w2[p2++] = 0x74; w2[p2++] = 0x09;                                     /* jz +9 */
+    static const uint8_t zero_len[9] = {0x49, 0xc7, 0x44, 0x24, 0x08, 0x00, 0x00, 0x00, 0x00}; /* movq $0,8(%r12) */
+    memcpy(w2 + p2, zero_len, sizeof(zero_len)); p2 += sizeof(zero_len);
+    memcpy(w2 + p2, src + s.err_off, s.err_len); p2 += s.err_len;       /* relocated movups %xmm15,disp(%rsp) */
+    w2[p2++] = 0x48; w2[p2++] = 0x85; w2[p2++] = 0xc0;                   /* test %rax,%rax (restore flags for following je) */
+    int32_t d_back = 0;
+    if (!rel32_ok(s2_va + p2 + 5, addr + s.err_off + s.err_len, &d_back)) return -1;
+    w2[p2++] = 0xe9; memcpy(w2 + p2, &d_back, 4); p2 += 4;
+
+    /* ---- patch sites ---- */
+    uint8_t p_r8[6];
+    int32_t d1 = 0;
+    if (!rel32_ok(addr + s.r8_off + 5, s1_va, &d1)) return -1;
+    p_r8[0] = 0xe8; memcpy(p_r8 + 1, &d1, 4); p_r8[5] = 0x90;
+    uint8_t p_err[9];
+    int32_t d2 = 0;
+    if (!rel32_ok(addr + s.err_off + 5, s2_va, &d2)) return -1;
+    p_err[0] = 0xe9; memcpy(p_err + 1, &d2, 4);
+    for (size_t k = 5; k < s.err_len; k++) p_err[k] = 0x90;
+
+    if (patch_code(addr + s.err_off, p_err, s.err_len) != 0) return -1;
+    if (patch_code(addr + s.r8_off, p_r8, sizeof(p_r8)) != 0) return -1;
+    ta->used += s1_len + ((p2 + 15) & ~(size_t)15);
+    LOGF("installed waitInBackground task-log delta-append hook @ 0x%lx (last=0x%x, err=+0x%lx) -> stubs 0x%lx/0x%lx",
+         (unsigned long)(addr + s.r8_off), (unsigned)s.last_disp, (unsigned long)s.err_off,
+         (unsigned long)s1_va, (unsigned long)s2_va);
+    return 0;
+}
+
+/* RunCommandTool.Execute: movq $150000000,0x38(%rax) (commandOutputStreamer publish interval) */
+static int patch_step_stream_interval(uintptr_t addr, size_t sz, int64_t interval_ns) {
+    if (sz < 0x200 || interval_ns <= 150000000LL || interval_ns > 60000000000LL) return -1;
+    const uint8_t *p = (const uint8_t *)addr;
+    static const uint8_t pat[8] = {0x48, 0xc7, 0x40, 0x38, 0x80, 0xd1, 0xf0, 0x08};
+    size_t hit = 0;
+    int n = 0;
+    for (size_t i = 0; i + sizeof(pat) <= sz; i++) {
+        if (memcmp(p + i, pat, sizeof(pat)) == 0) { hit = i; n++; }
+    }
+    if (n != 1) {
+        LOGF("RunCommandTool.Execute 150ms stream interval not found (n=%d)", n);
+        return -1;
+    }
+    if (interval_ns > INT32_MAX) interval_ns = INT32_MAX; /* imm32 (sign-extended): max ~2.1 s */
+    int32_t imm = (int32_t)interval_ns;
+    if (patch_code(addr + hit + 4, (const uint8_t *)&imm, 4) == 0) {
+        LOGF("patched RunCommandTool.Execute step stream interval @ 0x%lx: 150ms -> %dms",
+             (unsigned long)(addr + hit), (int)(imm / 1000000));
+        return 0;
+    }
+    return -1;
 }
 
 /* ---- Symbol table & BuildID disk cache ---- */
@@ -1372,6 +1795,14 @@ enum {
     SYM_DBTRAJ_STEPS_SLICE,
     SYM_PROTO_CLONE,
     SYM_CREDIT_USAGE_SUMMARY,
+    SYM_CONTEXT_BACKGROUND,
+    SYM_TASK_LOG_PROGRESS,
+    SYM_FS_PATH_WRITEFILE,
+    SYM_FS_PATH_APPENDFILE,
+    SYM_FS_PATH_READFILE,
+    SYM_TO_VALID_UTF8,
+    SYM_RUN_COMMAND_EXECUTE,
+    SYM_TASK_LOG_FLUSH_FN,
     SYM_COUNT
 };
 
@@ -1448,7 +1879,8 @@ static const char *const k_sym_names[SYM_COUNT] = {
     [SYM_STREAM_CONV_UPDATES]   = "google3/third_party/jetski/cli/backend/backend.(*ServerBackend).StreamConversationUpdates",
     [SYM_PROFILER_IS_ENABLED]   = "google3/third_party/jetski/language_server/profiling/profiling.(*Profiler).IsEnabled",
     [SYM_MEM_MON_ENABLED]       = "google3/third_party/jetski/language_server/language_server.(*Server).isConversationMemoryMonitorEnabled",
-    [SYM_PRIMES_TRACING_FN]     = "google3/third_party/jetski/language_server/language_server.CreateLanguageServerAndServe.func10",
+    /* closure family (prefix + content match, see k_sym_families): closure index drifts across releases */
+    [SYM_PRIMES_TRACING_FN]     = "google3/third_party/jetski/language_server/language_server.CreateLanguageServerAndServe.func",
     [SYM_STEPCACHE_TRACK]       = "google3/third_party/jetski/cortex/trajectory/dbtrajectory/dbtrajectory.(*stepCache).trackFullStepLocked",
     [SYM_GLOBAL_CAT_INFOS]      = "google3/third_party/jetski/models/model_config/model_config.globalCatalog.GetModelInfos",
     [SYM_CLONE_MODEL_INFOS]     = "google3/third_party/jetski/models/model_config/model_config.cloneModelInfos",
@@ -1456,10 +1888,19 @@ static const char *const k_sym_names[SYM_COUNT] = {
     [SYM_DBTRAJ_STEPS_SLICE]    = "google3/third_party/jetski/cortex/trajectory/dbtrajectory/dbtrajectory.(*dbTrajectory).StepsSlice",
     [SYM_PROTO_CLONE]           = "google3/third_party/golang/protobuf/v2/proto/proto.Clone",
     [SYM_CREDIT_USAGE_SUMMARY]  = "google3/third_party/jetski/cortex/utils/utils.ComputeCreditUsageSummary",
+    [SYM_CONTEXT_BACKGROUND]    = "context.Background",
+    [SYM_TASK_LOG_PROGRESS]     = "google3/third_party/gemini_coder/framework/task/task.(*taskImpl).LogProgress",
+    [SYM_FS_PATH_WRITEFILE]     = "google3/third_party/oneharness/internal/fs/fs.Path.WriteFile",
+    [SYM_FS_PATH_APPENDFILE]    = "google3/third_party/oneharness/internal/fs/fs.Path.AppendFile",
+    [SYM_FS_PATH_READFILE]      = "google3/third_party/oneharness/internal/fs/fs.Path.ReadFile",
+    [SYM_TO_VALID_UTF8]         = "google3/third_party/oneharness/internal/goutils/goutils.ToValidUTF8StringWithReplacement",
+    [SYM_RUN_COMMAND_EXECUTE]   = "google3/third_party/oneharness/internal/tools/tools.(*RunCommandTool).Execute",
+    /* closure family: the 1 s background-task log flusher inside waitInBackground */
+    [SYM_TASK_LOG_FLUSH_FN]     = "google3/third_party/oneharness/internal/tools/tools.(*runningCommand).waitInBackground.func",
 };
 
 #define CACHE_MAGIC 0x41475953U /* "AGYS" */
-#define CACHE_VERSION 11U
+#define CACHE_VERSION 12U
 
 struct sym_cache {
     uint32_t magic;
@@ -1470,12 +1911,44 @@ struct sym_cache {
     uint64_t sym_size[SYM_COUNT];
     uint64_t pragma_cache_vaddr;
     uint64_t pragma_wal_vaddr;
+    uint64_t pragma_page_vaddr;
 };
 
 static const char k_pragma_cache_old[] = "PRAGMA cache_size = -4000";
 static const char k_pragma_cache_new[] = "PRAGMA cache_size = -512 ";
 static const char k_pragma_wal_old[]   = "PRAGMA journal_size_limit = 67108864";
 static const char k_pragma_wal_new[]   = "PRAGMA journal_size_limit = 4194304 ";
+static const char k_pragma_page_old[]  = "PRAGMA page_size = 32768";
+
+/* Closure families: resolved by name prefix + numeric suffix + code-content predicate,
+ * because Go renumbers anonymous closures (funcN) between releases. */
+static uintptr_t g_scan_utf8_live = 0;
+
+static int pred_primes_tracing(uintptr_t live, size_t sz) {
+    return find_feature_bool_call(live, sz, "enable-primes-tracing") >= 0;
+}
+
+static int pred_task_log_flush(uintptr_t live, size_t sz) {
+    struct flush_sites s;
+    return g_scan_utf8_live && find_task_log_flush_sites(live, sz, g_scan_utf8_live, &s) == 0;
+}
+
+struct sym_family {
+    int sym;
+    int (*pred)(uintptr_t live, size_t sz);
+};
+
+static const struct sym_family k_sym_families[] = {
+    {SYM_PRIMES_TRACING_FN, pred_primes_tracing},
+    {SYM_TASK_LOG_FLUSH_FN, pred_task_log_flush},
+};
+#define N_FAMILIES (sizeof(k_sym_families) / sizeof(k_sym_families[0]))
+
+static int is_family_sym(int s) {
+    for (size_t f = 0; f < N_FAMILIES; f++)
+        if (k_sym_families[f].sym == s) return 1;
+    return 0;
+}
 
 static int build_cache_path(const char *build_id, uintptr_t text_vaddr, char *out, size_t out_sz) {
     if (!build_id || !build_id[0]) return -1;
@@ -1608,8 +2081,9 @@ static int scan_binary_symbols(int fd, const struct elf_secs *secs, struct sym_c
     const uint32_t *ftab = (const uint32_t *)(pch + pcln_off);
     const char *fn_names = (const char *)(pch + funcname_off);
     uint32_t found = 0;
+    const uint32_t exact_total = SYM_COUNT - (uint32_t)N_FAMILIES;
 
-    for (uint64_t i = 0; i < nfunc && found < SYM_COUNT; i++) {
+    for (uint64_t i = 0; i < nfunc && found < exact_total; i++) {
         uint32_t entry_off = ftab[i * 2];
         uint32_t func_off = ftab[i * 2 + 1];
         if (pcln_off + func_off + 8 > pcln_size) continue;
@@ -1617,15 +2091,47 @@ static int scan_binary_symbols(int fd, const struct elf_secs *secs, struct sym_c
         memcpy(&name_off, pch + pcln_off + func_off + 4, 4);
         if (name_off < 0 || funcname_off + (uint64_t)name_off >= pcln_size) continue;
         const char *name = fn_names + name_off;
-        if (name[0] != 'g' && name[0] != 'r') continue;
+        if (name[0] != 'g' && name[0] != 'r' && name[0] != 'c') continue;
 
         for (int s = 0; s < SYM_COUNT; s++) {
-            if (sc->sym_vaddr[s] == 0 && strcmp(name, k_sym_names[s]) == 0) {
+            if (sc->sym_vaddr[s] == 0 && strcmp(name, k_sym_names[s]) == 0 && !is_family_sym(s)) {
                 uint32_t next_off = ftab[(i + 1) * 2];
                 sc->sym_vaddr[s] = text_start_vaddr + entry_off;
                 sc->sym_size[s] = (next_off > entry_off) ? (uint64_t)(next_off - entry_off) : 0;
                 found++;
                 break;
+            }
+        }
+    }
+
+    /* Closure families: prefix + all-digit suffix + content predicate on live .text */
+    g_scan_utf8_live = sc->sym_vaddr[SYM_TO_VALID_UTF8] ? g_load_bias + (uintptr_t)sc->sym_vaddr[SYM_TO_VALID_UTF8] : 0;
+    for (uint64_t i = 0; i < nfunc; i++) {
+        uint32_t entry_off = ftab[i * 2];
+        uint32_t func_off = ftab[i * 2 + 1];
+        if (pcln_off + func_off + 8 > pcln_size) continue;
+        int32_t name_off = 0;
+        memcpy(&name_off, pch + pcln_off + func_off + 4, 4);
+        if (name_off < 0 || funcname_off + (uint64_t)name_off >= pcln_size) continue;
+        const char *name = fn_names + name_off;
+        if (name[0] != 'g') continue;
+        for (size_t f = 0; f < N_FAMILIES; f++) {
+            int s = k_sym_families[f].sym;
+            if (sc->sym_vaddr[s] != 0) continue;
+            size_t plen = strlen(k_sym_names[s]);
+            if (strncmp(name, k_sym_names[s], plen) != 0) continue;
+            const char *suf = name + plen;
+            if (!*suf) continue;
+            int digits = 1;
+            for (const char *c = suf; *c; c++) if (*c < '0' || *c > '9') { digits = 0; break; }
+            if (!digits) continue;
+            uint32_t next_off = ftab[(i + 1) * 2];
+            uint64_t fsz = (next_off > entry_off) ? (uint64_t)(next_off - entry_off) : 0;
+            uint64_t vaddr = text_start_vaddr + entry_off;
+            if (fsz && k_sym_families[f].pred(g_load_bias + (uintptr_t)vaddr, (size_t)fsz)) {
+                sc->sym_vaddr[s] = vaddr;
+                sc->sym_size[s] = fsz;
+                found++;
             }
         }
     }
@@ -1636,6 +2142,7 @@ static int scan_binary_symbols(int fd, const struct elf_secs *secs, struct sym_c
 
     sc->pragma_cache_vaddr = find_rodata_str(fd, secs, k_pragma_cache_old);
     sc->pragma_wal_vaddr = find_rodata_str(fd, secs, k_pragma_wal_old);
+    sc->pragma_page_vaddr = find_rodata_str(fd, secs, k_pragma_page_old);
     return 0;
 }
 
@@ -1932,7 +2439,7 @@ static void apply_go_patches(void) {
                               sym_live(&sc, SYM_MEM_MON_ENABLED),
                               sc.sym_size[SYM_MEM_MON_ENABLED], 0);
         if (sym_live(&sc, SYM_PRIMES_TRACING_FN))
-            patch_feature_bool_call("CreateLanguageServerAndServe.func10",
+            patch_feature_bool_call("CreateLanguageServerAndServe.funcN",
                                     sym_live(&sc, SYM_PRIMES_TRACING_FN),
                                     sc.sym_size[SYM_PRIMES_TRACING_FN],
                                     "enable-primes-tracing", 0);
@@ -1951,8 +2458,35 @@ static void apply_go_patches(void) {
                        sym_live(&sc, SYM_CM_LOAD_TRAJ) &&
                        sym_live(&sc, SYM_CM_ENSURE_LOADED) &&
                        sym_live(&sc, SYM_CM_NEW) &&
-                       sym_live(&sc, SYM_RUNTIME_NEWPROC));
-    if (want_pin_ws || want_unload || want_noclone_slice) {
+                       sym_live(&sc, SYM_RUNTIME_NEWPROC) &&
+                       sym_live(&sc, SYM_CONTEXT_BACKGROUND));
+    /* SSD write-amplification fixes (task-log O(n^2) rewrites, 150ms step republish, 32 KiB pages) */
+    int fix_ssd = (env_long("AGY_SLIM_FIX_SSD_BURN", 1) != 0);
+    int want_tasklog = (fix_ssd && env_long("AGY_SLIM_TASKLOG_APPEND", 1) != 0 &&
+                        sym_live(&sc, SYM_TASK_LOG_PROGRESS) &&
+                        sym_live(&sc, SYM_FS_PATH_WRITEFILE) &&
+                        sym_live(&sc, SYM_FS_PATH_APPENDFILE) &&
+                        sym_live(&sc, SYM_FS_PATH_READFILE));
+    if (fix_ssd) {
+        long stream_ms = env_long("AGY_SLIM_STEP_STREAM_MS", 1000);
+        if (stream_ms > 150 && sym_live(&sc, SYM_RUN_COMMAND_EXECUTE)) {
+            patch_step_stream_interval(sym_live(&sc, SYM_RUN_COMMAND_EXECUTE),
+                                       sc.sym_size[SYM_RUN_COMMAND_EXECUTE],
+                                       (int64_t)stream_ms * 1000000LL);
+        }
+        long page = env_long("AGY_SLIM_SQLITE_PAGE_SIZE", 4096);
+        if ((page == 4096 || page == 8192 || page == 16384) && sc.pragma_page_vaddr) {
+            char rep[sizeof(k_pragma_page_old)];
+            /* same length, space padded: "PRAGMA page_size = 4096 " (new DBs only; SQLite ignores it on existing DBs) */
+            snprintf(rep, sizeof(rep), "PRAGMA page_size = %-5ld", page);
+            uintptr_t a = g_load_bias + (uintptr_t)sc.pragma_page_vaddr;
+            if (strlen(rep) == sizeof(k_pragma_page_old) - 1 &&
+                patch_rodata(a, k_pragma_page_old, rep, sizeof(k_pragma_page_old) - 1) == 0) {
+                LOGF("patched rodata PRAGMA page_size = %ld (new conversation DBs) @ 0x%lx", page, (unsigned long)a);
+            }
+        }
+    }
+    if (want_pin_ws || want_unload || want_noclone_slice || want_tasklog) {
         struct tramp_arena ta;
         uintptr_t text_lo = g_load_bias + secs.text_vaddr;
         uintptr_t text_hi = text_lo + secs.text_size;
@@ -1972,7 +2506,12 @@ static void apply_go_patches(void) {
             }
             if (want_unload) {
                 int ok = 0;
-                if (install_cm_capture_hook(&ta, "CascadeManager.ensureTrajectoryLoaded",
+                uintptr_t bg_itab = resolve_bg_ctx_itab(sym_live(&sc, SYM_CONTEXT_BACKGROUND),
+                                                        sc.sym_size[SYM_CONTEXT_BACKGROUND]);
+                *(volatile uint64_t *)(ta.data_va + TD_BG_CTX_ITAB) = (uint64_t)bg_itab;
+                *(volatile uint64_t *)(ta.data_va + TD_SENTINEL_PTR) = (uint64_t)(ta.data_va + TD_UNLOAD_SENTINEL);
+                if (bg_itab &&
+                    install_cm_capture_hook(&ta, "CascadeManager.ensureTrajectoryLoaded",
                                             sym_live(&sc, SYM_CM_ENSURE_LOADED),
                                             sc.sym_size[SYM_CM_ENSURE_LOADED]) == 0 &&
                     install_cm_capture_hook(&ta, "CascadeManager.New",
@@ -1993,7 +2532,30 @@ static void apply_go_patches(void) {
                     LOGF("unload-on-close hook setup incomplete");
                 }
             }
+            if (want_tasklog) {
+                if (install_task_log_append_hook(&ta,
+                                                 sym_live(&sc, SYM_TASK_LOG_PROGRESS),
+                                                 sc.sym_size[SYM_TASK_LOG_PROGRESS],
+                                                 sym_live(&sc, SYM_FS_PATH_WRITEFILE),
+                                                 sym_live(&sc, SYM_FS_PATH_APPENDFILE),
+                                                 sym_live(&sc, SYM_FS_PATH_READFILE)) == 0 &&
+                    sym_live(&sc, SYM_TASK_LOG_FLUSH_FN) && sym_live(&sc, SYM_TO_VALID_UTF8)) {
+                    install_task_log_delta_hook(&ta,
+                                                sym_live(&sc, SYM_TASK_LOG_FLUSH_FN),
+                                                sc.sym_size[SYM_TASK_LOG_FLUSH_FN],
+                                                sym_live(&sc, SYM_TO_VALID_UTF8));
+                }
+            }
             if (ta.used > 0) {
+                const char *dump = getenv("AGY_SLIM_DUMP_TRAMP");
+                if (dump && dump[0]) {
+                    int dfd = open(dump, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+                    if (dfd >= 0) {
+                        ssize_t wr = write(dfd, ta.code, ta.used);
+                        close(dfd);
+                        LOGF("dumped %zd trampoline bytes @ 0x%lx to %s", wr, (unsigned long)ta.code, dump);
+                    }
+                }
                 seal_trampoline(&ta);
             }
         }

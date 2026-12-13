@@ -96,6 +96,7 @@ def main():
         "AGY_SLIM_FAST_MODEL_CATALOG": "1",
         "AGY_SLIM_NOCLONE_STEPS_SLICE": "1",
         "AGY_SLIM_SKIP_CREDIT_SUMMARY": "1",
+        "AGY_SLIM_FIX_SSD_BURN": "1",
     })
     r1 = subprocess.run([AGY_BIN, "--version"], capture_output=True, text=True, env=env_dbg)
     assert r1.returncode == 0, f"agy --version failed: rc={r1.returncode}\n{r1.stderr}"
@@ -158,7 +159,8 @@ def main():
 
     if res_cnt < tot_cnt or bad:
         print("\nSome symbols did not resolve or had signature mismatches; searching binary for candidates:")
-        missing = [s for s in expected if s.split(".")[-1] not in r1.stderr]
+        # closure families end in ".func" (prefix match + content check); show their siblings too
+        missing = [s for s in expected if s.split("/")[-1] not in r1.stderr and not s.endswith(".func")]
         fuzzy_suggest(missing, AGY_BIN)
         return 1
 
